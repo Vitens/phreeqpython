@@ -39,9 +39,10 @@ class Gas(object):
 
     @property
     def dry_fractions(self):
-        try:
-            total = self.total_moles - self.components['H2O(g)']
-        except:
-            total = self.total_moles
-
-        return {name: value/total for (name, value) in self.components.items()}
+        dry_components = {
+            name: value for name, value in self.components.items() if name != 'H2O(g)'
+        }
+        total = sum(dry_components.values())
+        if total == 0:
+            return {name: 0.0 for name in dry_components}
+        return {name: value / total for name, value in dry_components.items()}

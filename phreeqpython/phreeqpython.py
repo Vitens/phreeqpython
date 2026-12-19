@@ -37,41 +37,38 @@ class PhreeqPython(object):
         self.ip.load_database(database_path)
 
 
+        self.buffer = False
+        self.solution_counter = -1
+        self.gas_counter = -1
+        self.phase_counter = -1
+        self.chain_solution_number = None
+
         if from_file:
-            dump = gzip.open(from_file,"rb")
-            try:
-                inputstr = dump.read().decode('utf-8') + "END"
+            with gzip.open(from_file, "rb") as dump:
+                inputstr = dump.read().decode('utf-8') + "\nEND\n"
                 self.ip.run_string(inputstr)
 
                 solutions = self.ip.get_solution_list()
                 # force IPHREEQC to calculate all the solution properties
                 for solution_number in solutions:
-                    self.change_solution(solution_number,{'Na':0})
+                    self.change_solution(solution_number, {'Na': 0})
 
-                self.solution_counter = solutions[-1]
-                # precalculte all solutions
-            finally:
-                dump.close()
-
-        else:
-            self.buffer = False
-            self.solution_counter = -1
-            self.gas_counter = -1
-            self.phase_counter = -1
+                if solutions:
+                    self.solution_counter = solutions[-1]
         
-    def add_equilibrium_phase(self, components=[], to_si=[], amount=[]):
+    def add_equilibrium_phase(self, components=None, to_si=None, amount=None):
         self.phase_counter += 1
 
         inputstr = "EQUILIBRIUM_PHASE {}\n".format(self.phase_counter)
 
-        components = [components] if not isinstance(components, list) else components
-        to_si = [to_si] if not isinstance(to_si, list) else to_si
-        amount = [amount] if not isinstance(amount, list) else amount
+        components = [] if components is None else (list(components) if isinstance(components, list) else [components])
+        to_si = [] if to_si is None else (list(to_si) if isinstance(to_si, list) else [to_si])
+        amount = [] if amount is None else (list(amount) if isinstance(amount, list) else [amount])
 
-        if(len(to_si) < len(components)):
-            to_si.extend([0 for i in range(len(components)-len(to_si))])
-        if(len(amount) < len(components)):
-            amount.extend([10 for i in range(len(components)-len(amount))])
+        if len(to_si) < len(components):
+            to_si.extend([0 for _ in range(len(components) - len(to_si))])
+        if len(amount) < len(components):
+            amount.extend([10 for _ in range(len(components) - len(amount))])
 
 
 
@@ -90,7 +87,7 @@ class PhreeqPython(object):
         if fixed_pressure and fixed_volume:
             raise ValueError("Cannot create a gas with a fixed pressure and a fixed volume!")
 
-        if equilibrate_with is not False and not fixed_volume:
+        if equilibrate_with is not False and equilibrate_with is not None and not fixed_volume:
             raise ValueError("Only gas phases with a fixed_volume can be created in equilibrium with a solution")
 
         self.gas_counter += 1
@@ -105,10 +102,10 @@ class PhreeqPython(object):
         inputstr += "-volume {}\n".format(volume)
         inputstr += "-pressure {}\n".format(pressure)
 
-        for gas, pressure in components.items():
-            inputstr += "{} {} \n".format(gas, pressure)
+        for gas, comp_pressure in (components or {}).items():
+            inputstr += "{} {} \n".format(gas, comp_pressure)
 
-        if equilibrate_with:
+        if equilibrate_with is not False and equilibrate_with is not None:
             if isinstance(equilibrate_with, Solution):
                 inputstr += "-equilibrate {}\n".format(equilibrate_with.number)
             else:
@@ -199,6 +196,8 @@ class PhreeqPython(object):
         if create_new:
             self.solution_counter += 1
             solution_number = self.solution_counter
+            if self.chain:
+                self.chain_solution_number = solution_number
 
         if not self.chain:
             inputstr += "SAVE SOLUTION "+str(solution_number) + "\n"
@@ -209,28 +208,29 @@ class PhreeqPython(object):
 
         return Solution(self, solution_number)
 
-    def equalize_solution(self, solution_number, phases, to_si, in_phase=[10], with_element=[None]):
+    def equalize_solution(self, solution_number, phases, to_si, in_phase=None, with_element=None):
         """ saturate or desaturate (equalize) a solution with one or more phases """
 
-        if not isinstance(phases, list):
-            phases = [phases]
-        if not isinstance(to_si, list):
-            to_si = [to_si]
-        if not isinstance(in_phase, list):
-            in_phase = [in_phase]
-        if not isinstance(with_element, list):
-            with_element = [with_element]
-
+        phases = list(phases) if isinstance(phases, list) else [phases]
+        to_si = list(to_si) if isinstance(to_si, list) else [to_si]
+        if in_phase is None:
+            in_phase = [10]
         else:
-            # fix default inputs
-            if len(to_si) < len(phases):
-                to_si.extend([0 for i in range(len(phases)-len(to_si))])
+            in_phase = list(in_phase) if isinstance(in_phase, list) else [in_phase]
+        if with_element is None:
+            with_element = [None]
+        else:
+            with_element = list(with_element) if isinstance(with_element, list) else [with_element]
 
-            if len(in_phase) < len(phases):
-                in_phase.extend([10 for i in range(len(phases)-len(in_phase))])
+        # fill default inputs for shorter lists
+        if len(to_si) < len(phases):
+            to_si.extend([0 for _ in range(len(phases) - len(to_si))])
 
-            if len(with_element) < len(phases):
-                with_element.extend([None for i in range(len(phases)-len(with_element))])
+        if len(in_phase) < len(phases):
+            in_phase.extend([10 for _ in range(len(phases) - len(in_phase))])
+
+        if len(with_element) < len(phases):
+            with_element.extend([None for _ in range(len(phases) - len(with_element))])
 
         inputstr = ""
 
@@ -257,14 +257,10 @@ class PhreeqPython(object):
 
     def mix_solutions(self, solutions):
         """ Create a mixture from two other solutions """
-        # add a solution to the VIPhreeqc Stack
-        self.solution_counter += 1
-        # mix two or more solutions to obtain a new solution
-        inputstr = "MIX 1 \n"
         # set of phreeqpython IDs
         pp_ids = set()
-
         extraneous = {}
+        fractions_by_number = {}
 
         def merge_extraneous(n, extraneous, fraction):
             for k, v in n.items():
@@ -275,23 +271,27 @@ class PhreeqPython(object):
                     extraneous[k] = extraneous.get(k, 0) + v * fraction
 
         for solution, fraction in solutions.items():
-
-            merge_extraneous(solution.extraneous, extraneous, fraction)
-
             if isinstance(solution, Solution):
                 pp_ids.add(solution.pp.ip.id_)
-                inputstr += str(solution.number) + " " + str(fraction) + "\n"
+                merge_extraneous(solution.extraneous, extraneous, fraction)
+                number = solution.number
             else:
-                inputstr += str(solution) + " " + str(fraction) + "\n"
-
-        inputstr += "SAVE SOLUTION "+str(self.solution_counter) + "\n"
-        inputstr += "END \n"
+                number = solution
+            fractions_by_number[number] = fractions_by_number.get(number, 0) + fraction
 
         if len(pp_ids) > 1:
             raise ValueError('Cannot Mix solutions belonging to seperate PhreeqPython instances!')
 
-        self.ip.run_string(inputstr)
+        new_number = self.solution_counter + 1
+        # mix two or more solutions to obtain a new solution
+        inputstr = "MIX 1 \n"
+        for number, fraction in fractions_by_number.items():
+            inputstr += str(number) + " " + str(fraction) + "\n"
+        inputstr += "SAVE SOLUTION " + str(new_number) + "\n"
+        inputstr += "END \n"
 
+        self.ip.run_string(inputstr)
+        self.solution_counter = new_number
 
         return Solution(self, self.solution_counter, extraneous=extraneous)
 
@@ -319,10 +319,11 @@ class PhreeqPython(object):
         inputstr = "USE SOLUTION " + str(solution_number) + "\n"
         inputstr += "REACTION_TEMPERATURE 1 \n"
         inputstr += str(temperature) + "\n"
-        inputstr += "SAVE SOLUTION "+str(solution_number) + "\n"
+        inputstr += "SAVE SOLUTION " + str(solution_number) + "\n"
+        inputstr += "END\n"
 
         self.ip.run_string(inputstr)
-        return Solution(self, self.solution_counter)
+        return Solution(self, solution_number)
 
     def copy_solution(self, solution_number):
         """ Copy a solution to create a new one """
@@ -372,31 +373,36 @@ class PhreeqPython(object):
             solution_number_list = []
 
         inputstr = "DUMP \n"
-        inputstr += "-file "+filename + "\n"
         inputstr += "-solution " + ' '.join(map(str, solution_number_list)) + "\n"
-        inputstr += "END"
+        inputstr += "END\n"
 
         self.ip.set_dump_string_on()
-        self.ip.run_string(inputstr)
-
-        dump = self.ip.get_dump_string()
+        try:
+            self.ip.run_string(inputstr)
+            dump = self.ip.get_dump_string()
+        finally:
+            self.ip.set_dump_string_off()
 
         # write to file
-        dumpfile = gzip.open(filename,'w')
-        dumpfile.write(dump)
-        dumpfile.close()
-
-        self.ip.set_dump_string_off()
+        with gzip.open(filename, 'wb') as dumpfile:
+            dumpfile.write(dump)
     
     def start_chain(self, number):
         self.chain = True
-        self.chain_buffer = "USE SOLUTION "+str(number) + "\n" 
+        self.chain_solution_number = number
+        self.chain_buffer = "USE SOLUTION " + str(number) + "\n"
 
     def end(self):
+        if not self.chain or self.chain_solution_number is None:
+            raise RuntimeError("No active chain to end.")
+        target = self.chain_solution_number
+        buf = self.chain_buffer
         self.chain = False
-        inputstr = "SAVE SOLUTION "+str(self.solution_counter) + "\n"
+        self.chain_solution_number = None
+        self.chain_buffer = ""
+        inputstr = "SAVE SOLUTION " + str(target) + "\n"
         inputstr += "END \n"
-        self.ip.run_string(self.chain_buffer + inputstr)
+        self.ip.run_string(buf + inputstr)
 
 
     def get_solution_list(self):
