@@ -68,7 +68,7 @@ class VIPhreeqc(object):
                            [c_int, ctypes.c_char_p], c_int),
                           ('_add_error', phreeqc.AddError,
                            [c_int, ctypes.c_char_p], c_int),
-                          ('_add_error', phreeqc.AddWarning,
+                          ('_add_warning', phreeqc.AddWarning,
                            [c_int, ctypes.c_char_p], c_int),
                           ('_clear_accumlated_lines',
                            phreeqc.ClearAccumulatedLines, [c_int], c_int),
@@ -276,7 +276,9 @@ class VIPhreeqc(object):
 
     # surface
     def get_thickness(self, surface):
-        return self._get_surface_thickness(self.id_, surface)
+        raise NotImplementedError(
+            "GetSurfaceThickness is not exported by the bundled VIPhreeqc library."
+        )
 
     # gas
     def get_gas_volume(self, gas):
@@ -288,7 +290,10 @@ class VIPhreeqc(object):
     def get_gas_total_moles(self, gas):
         return self._get_gas_total_moles(self.id_, gas)
     def get_gas_components(self, gas):
-        return self._get_gas_components(self.id_, gas).decode('utf-8').split(",")
+        raw = self._get_gas_components(self.id_, gas)
+        if not raw:
+            return []
+        return [item for item in raw.decode('utf-8').split(",") if item]
     def get_gas_component_moles(self, gas, component):
         return self._get_gas_component_moles(self.id_, gas, bytes(component, 'utf-8'))
 
@@ -302,18 +307,25 @@ class VIPhreeqc(object):
 
     def get_gas_components_fractions(self, gas):
         total_moles = self.get_gas_total_moles(gas)
-
-        return {name: value/total_moles for (name, value) in self.get_gas_components_moles(gas).items()}
+        component_moles = self.get_gas_components_moles(gas)
+        if total_moles == 0:
+            return {name: 0.0 for name in component_moles}
+        return {name: value / total_moles for (name, value) in component_moles.items()}
 
     def get_gas_components_pressures(self, gas):
         total_moles = self.get_gas_total_moles(gas)
         total_pressure = self.get_gas_pressure(gas)
-
-        return {name: value/total_moles * total_pressure for (name, value) in self.get_gas_components_moles(gas).items()}
+        component_moles = self.get_gas_components_moles(gas)
+        if total_moles == 0:
+            return {name: 0.0 for name in component_moles}
+        return {name: value / total_moles * total_pressure for (name, value) in component_moles.items()}
 
     # equilibrium phase
     def get_equilibrium_phase_components(self, phase):
-        return self._get_equilibrium_phase_components(self.id_, phase).decode('utf-8').split(",")
+        raw = self._get_equilibrium_phase_components(self.id_, phase)
+        if not raw:
+            return []
+        return [item for item in raw.decode('utf-8').split(",") if item]
 
     def get_equilibrium_phase_component_moles(self, phase, component):
         return self._get_equilibrium_phase_component_moles(self.id_, phase, bytes(component, 'utf-8'))
@@ -380,10 +392,15 @@ class VIPhreeqc(object):
 
     def get_species_masters(self, solution):
         """ Returns a dict of species and their masters """
-        species_list = self._get_species_masters(self.id_, solution).decode('utf-8').split(";")
+        raw = self._get_species_masters(self.id_, solution)
+        if not raw:
+            return {}
         species_dict = {}
-        for specie in species_list:
-            species_dict[specie.split(":")[0]] = specie.split(":")[1].split(",")[:-1]
+        for specie in raw.decode('utf-8').split(";"):
+            if ":" not in specie:
+                continue
+            name, masters = specie.split(":", 1)
+            species_dict[name] = [m for m in masters.split(",") if m]
         return species_dict
 
     def get_masters_species(self, solution):
@@ -400,12 +417,18 @@ class VIPhreeqc(object):
         solution_list = self._get_solution_list(self.id_).decode('utf-8').split(",")
         return [int(s) for s in solution_list if isinstance(s, str) and len(s)>0]
     def get_species(self, solution):
-        return self._get_species(self.id_, solution).decode('utf-8').split(",")
+        raw = self._get_species(self.id_, solution)
+        if not raw:
+            return []
+        return [item for item in raw.decode('utf-8').split(",") if item]
     def get_si(self, solution, phase):
         return self._get_si(self.id_, solution, bytes(phase, 'utf-8'))
     def get_phases(self, solution):
         # no idea why this is necessary.. it won't work otherwise
-        return self.dll.GetPhases(self.id_, solution).decode('utf-8').split(",")
+        raw = self.dll.GetPhases(self.id_, solution)
+        if not raw:
+            return []
+        return [item for item in raw.decode('utf-8').split(",") if item]
     def get_phases_si(self, solution):
         """ Returns a list of phases and their solubility index """
         phases = self.get_phases(solution)
@@ -414,7 +437,10 @@ class VIPhreeqc(object):
             phases_si[phase] = self.get_si(solution, phase)
         return phases_si
     def get_elements(self, solution):
-        return self._get_elements(self.id_, solution).decode('utf-8').split(",")
+        raw = self._get_elements(self.id_, solution)
+        if not raw:
+            return []
+        return [item for item in raw.decode('utf-8').split(",") if item]
 
     def get_elements_totals(self, solution):
         """ Returns a list of elements and their totals """
@@ -450,7 +476,7 @@ class VIPhreeqc(object):
         elif type_ == 0:
             val = None
         if type_ == 1:
-            self.raise_error(value.error_code)
+            self.raise_ipq_error(value.error_code)
         return val
 
     def get_selected_output_array(self):

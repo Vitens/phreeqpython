@@ -40,3 +40,19 @@ class TestUtility:
         assert round(
             convert_units('NaOH', 1, from_units='ug', to_units='mg'), 4
         ) == 0.001
+
+    def test_convert_units_ionic_and_redox(self):
+        import pytest
+
+        assert convert_units('CO3-2', 1, 'mmol', 'mg') == pytest.approx(60.008, abs=1e-3)
+        assert convert_units('HCO3-', 1, 'mmol', 'mg') == pytest.approx(61.016, abs=1e-3)
+        assert convert_units('Ca+2', 1, 'mmol', 'mg') == pytest.approx(40.078, abs=1e-3)
+        assert convert_units('NH4+', 1, 'mmol', 'mg') == pytest.approx(18.039, abs=1e-3)
+        assert convert_units('SO4-2', 1, 'mmol', 'mg') == pytest.approx(96.056, abs=1e-3)
+        assert convert_units('Fe+3', 1, 'mmol', 'mg') == pytest.approx(55.845, abs=1e-3)
+        assert convert_units('C(4)', 1, 'mmol', 'mg') == pytest.approx(12.011, abs=1e-3)
+
+        with pytest.raises(ValueError):
+            convert_units('NaOH', 1, from_units='mol', to_units='ppm')
+        with pytest.raises(ValueError):
+            convert_units('NaOH', 1, from_units='ppm', to_units='mol')

@@ -7,6 +7,92 @@ from .gas import Gas
 
 import numpy as np
 
+_CHARGE_SUFFIX_RE = re.compile(r'[+-]+\d*$')
+_BRACKET_OXIDATION_RE = re.compile(r'\[([A-Za-z]+)[+-]?\d+\]')
+_REDOX_STATE_RE = re.compile(r'^[A-Za-z]+\(-?\d+\)$')
+_ELEMENT_SYMBOL_RE = re.compile(r'^[A-Z][a-z]*$')
+_HOMONUCLEAR_MOLECULE_RE = re.compile(r'^[A-Z][a-z]?\d+$')
+_FORMULA_TOKEN_RE = re.compile(r'([A-Z][a-z]*|\(|\))(\d*)')
+
+
+def _normalize_species(species):
+    """Strip trailing ionic charge and bracketed redox annotations."""
+    cleaned = _CHARGE_SUFFIX_RE.sub('', species)
+    return _BRACKET_OXIDATION_RE.sub(r'\1', cleaned)
+
+
+def _parse_formula_atoms(species):
+    """Parse a PHREEQC species string into exact atom counts."""
+    normalized = _normalize_species(species)
+    stack = [{}]
+    for token, count_str in _FORMULA_TOKEN_RE.findall(normalized):
+        count = int(count_str) if count_str else 1
+        if token == '(':
+            stack.append({})
+        elif token == ')':
+            if len(stack) > 1:
+                group = stack.pop()
+                for atom, atom_count in group.items():
+                    stack[-1][atom] = stack[-1].get(atom, 0) + atom_count * count
+        else:
+            stack[-1][token] = stack[-1].get(token, 0) + count
+    while len(stack) > 1:
+        group = stack.pop()
+        for atom, atom_count in group.items():
+            stack[-1][atom] = stack[-1].get(atom, 0) + atom_count
+    return stack[0]
+
+
+def _count_moiety(species, moiety, pattern):
+    """Count stoichiometric occurrences of a polyatomic moiety in a species."""
+    normalized = _normalize_species(species)
+    total = 0
+    for match in pattern.finditer(normalized):
+        mult = match.group(1)
+        total += int(mult) if mult else 1
+    return total
+
+
+def _mix_solution_pair(sol_a, factor_a, sol_b, factor_b):
+    if sol_a.pp is sol_b.pp and sol_a.number == sol_b.number:
+        return sol_a.pp.mix_solutions({sol_a: factor_a + factor_b})
+    return sol_a.pp.mix_solutions({sol_a: factor_a, sol_b: factor_b})
+
+
+class _ScaledSolution(object):
+    """Immutable proxy representing a solution paired with a mixing factor."""
+
+    def __init__(self, solution, factor):
+        self.solution = solution
+        self.factor = float(factor)
+
+    def __mul__(self, other):
+        if isinstance(other, bool) or not isinstance(other, numbers.Real):
+            raise TypeError("Invalid operation, only multiplication by a number is allowed")
+        return _ScaledSolution(self.solution, self.factor * float(other))
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        return self.__div__(other)
+
+    def __div__(self, other):
+        if isinstance(other, bool) or not isinstance(other, numbers.Real):
+            raise TypeError("Invalid operation, only division by a number is allowed")
+        return _ScaledSolution(self.solution, self.factor / float(other))
+
+    def __add__(self, other):
+        if isinstance(other, _ScaledSolution):
+            return _mix_solution_pair(self.solution, self.factor, other.solution, other.factor)
+        if isinstance(other, Solution):
+            return _mix_solution_pair(self.solution, self.factor, other, 1.0)
+        raise TypeError("Invalid operation, only addition of two solutions is allowed")
+
+    def __repr__(self):
+        return f"<PhreeqPython._ScaledSolution {self.factor} * number {self.solution.number}>"
+
+
 class Solution(object):
     """An aqueous solution.
     
@@ -138,7 +224,7 @@ class Solution(object):
             self.pp.interact_solution_phase(self.number, gas_or_phase.number)
         return self
 
-    def equalize(self, phases, to_si=[0.0], in_phase=[10.0], with_chemical=[None]):
+    def equalize(self, phases, to_si=None, in_phase=None, with_chemical=None):
         """Equalize the solution with one or more pure phases.
         
         Args:
@@ -160,6 +246,12 @@ class Solution(object):
             for solid phases: SI = log10(IAP / Ksp)  
             for gases: SI = log10(p_gas), with p_gas the partial pressure.
         """
+        if to_si is None:
+            to_si = [0.0]
+        if in_phase is None:
+            in_phase = [10.0]
+        if with_chemical is None:
+            with_chemical = [None]
         self.pp.equalize_solution(self.number, phases, to_si, in_phase, with_chemical)
         return self
 
@@ -178,7 +270,7 @@ class Solution(object):
             >>> sol.saturate('Calcite')
             >>> sol.saturate('CO2(g)', to_si=-3.5) 
         """
-        if(self.si(phase) < 0):
+        if self.si(phase) < to_si:
             self.pp.equalize_solution(self.number, phase, to_si, in_phase)
         return self
 
@@ -241,22 +333,67 @@ class Solution(object):
         return self
     
     def total(self, element, units='mmol'):
-        """Returns the amount of a species in the solution.
+        """Returns the amount of an element, redox state, or species in the solution.
         
         Args:
-            element (str): Chemical species.
+            element (str): Chemical element, redox state (e.g. 'C(4)'), moiety, or species.
             units (str): Optional, unit of the amount.
         
         Returns:
-            float: Amount of the species (mmol).
+            float: Amount of the species (mmol by default).
         
         Examples:
             >>> sol.total('Na+')
             >>> sol.total('CO2')
             >>> sol.total('HCO3-', 'mg')
         """
-        amount = self.pp.ip.get_total_ion(self.number, element)
-        return convert_units(element, amount, to_units=units)
+        if _REDOX_STATE_RE.fullmatch(element):
+            amount = self.pp.ip.get_total(self.number, element)
+            if amount == -999.0:
+                return -999.0
+            return convert_units(element, amount, 'mol', units)
+
+        if '+' in element or '-' in element:
+            species_moles = self.pp.ip.get_species_moles(self.number)
+            if not species_moles or '-999' in species_moles:
+                return -999.0
+            return convert_units(element, species_moles.get(element, 0.0), 'mol', units)
+
+        if element in ('H', 'O'):
+            species_moles = self.pp.ip.get_species_moles(self.number)
+            if not species_moles or '-999' in species_moles:
+                return -999.0
+            amount = sum(
+                moles * _parse_formula_atoms(sp).get(element, 0)
+                for sp, moles in species_moles.items()
+            )
+            return convert_units(element, amount, 'mol', units)
+
+        if _ELEMENT_SYMBOL_RE.fullmatch(element):
+            amount = self.pp.ip.get_total_element(self.number, element)
+            if amount == -999.0:
+                return -999.0
+            return convert_units(element, amount, 'mol', units)
+
+        species_moles = self.pp.ip.get_species_moles(self.number)
+        if not species_moles or '-999' in species_moles:
+            return -999.0
+
+        if element in species_moles:
+            amount = species_moles[element]
+        elif _HOMONUCLEAR_MOLECULE_RE.fullmatch(element):
+            amount = 0.0
+        else:
+            escaped = re.escape(element)
+            tail = r'(?![0-9a-z])' if element[-1].isdigit() else r'(?![a-z])'
+            pattern = re.compile(
+                r'\(' + escaped + r'\)(\d*)|(?<!H)(?<!H\d)' + escaped + tail
+            )
+            amount = sum(
+                moles * _count_moiety(sp, element, pattern)
+                for sp, moles in species_moles.items()
+            )
+        return convert_units(element, amount, 'mol', units)
 
     def total_element(self, element, units='mmol'):
         """Returns the total amount of an element in the solution.
@@ -472,58 +609,32 @@ class Solution(object):
         return f"<PhreeqPython.{self.__class__.__name__} number {self.number}>"
         
     def __add__(self, other):
-        """Add two solutions.
-       
-        Warning: 
-            Remark for creating these:  
-                >>> sol3 = sol1 * 0.2 + sol2 * 0.8  
-                >>> sol3 = sol1 * 0.2  
-                >>> sol3 = sol1 / 4.0  
-                
-            currently, sol.factor is used to track the coefficient in making these mixtures.
-            
-            But doing this:
-            sol3 = sol1*2
-            does not increase sol3.mass, it only sets sol3.factor, which is not what the user wants.
-            
-            Also:
-            sol3 = sol1*1 + sol1*2
-            gives: sol3.mass = 2, not 3, because the second term sets sol1.factor = 2, and then the addition is evaluated
-            
-            Wouldn't it be easier and more intuitive to do as follows?:
-            sol1*2 calls:  
-            def __mul__(self, factor):  
-                mixture = self.pp.mix_solutions({self: factor})  
-                return mixture  
-            
-            No need anymore to track the factors, and the resulting solutions always reflect the proper amount.
-            sol3 = sol1 * 0.2 + sol2 * 0.8
-            will then call mix_solutions 3 times, small price to pay?            
-        """
-        if not isinstance(other, Solution):
-            raise TypeError("Invalid operation, only addition of two solutions is allowed")
-        mixture = self.pp.mix_solutions({self:self.factor, other:other.factor})
-        self.factor = 1
-        other.factor = 1
-        return mixture
+        """Add two solutions or scaled solution proxies."""
+        if isinstance(other, _ScaledSolution):
+            return _mix_solution_pair(self, 1.0, other.solution, other.factor)
+        if isinstance(other, Solution):
+            return _mix_solution_pair(self, 1.0, other, 1.0)
+        raise TypeError("Invalid operation, only addition of two solutions is allowed")
 
     def __truediv__(self, other):
         """Python 3 support."""
         return self.__div__(other)
 
     def __div__(self, other):
-        """Set devision factor."""
-        if not isinstance(other, numbers.Real):
+        """Return a scaled solution proxy without mutating this solution."""
+        if isinstance(other, bool) or not isinstance(other, numbers.Real):
             raise TypeError("Invalid operation, only division by a number is allowed")
-        self.factor = 1/float(other)
-        return self
+        return _ScaledSolution(self, 1.0 / float(other))
 
     def __mul__(self, other):
-        """Set multiplication factor."""
-        if not isinstance(other,numbers.Real):
-            raise TypeError("Invalid operation, only division by a number is allowed")
-        self.factor = float(other)
-        return self
+        """Return a scaled solution proxy without mutating this solution."""
+        if isinstance(other, bool) or not isinstance(other, numbers.Real):
+            raise TypeError("Invalid operation, only multiplication by a number is allowed")
+        return _ScaledSolution(self, float(other))
+
+    def __rmul__(self, other):
+        """Support left-hand numeric multiplication."""
+        return self.__mul__(other)
 
     # Accessor methods
     @property
@@ -531,7 +642,7 @@ class Solution(object):
         """Returns the ionic strength of the solution.
         
         Returns:
-            (float): The ionic strength (mol/L).
+            (float): The ionic strength (mol/kgw).
         """
         return self.pp.ip.get_mu(self.number)
     
@@ -540,7 +651,7 @@ class Solution(object):
         """Returns the ionic strength of the solution.
         
         Returns:
-            (float): The ionic strength (mol/L).
+            (float): The ionic strength (mol/kgw).
         
         """
         return self.I
